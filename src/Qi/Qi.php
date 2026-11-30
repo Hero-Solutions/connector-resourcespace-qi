@@ -40,9 +40,8 @@ class Qi
     private HttpUtil $httpUtil;
     private int $maxFieldValueLength;
 
-    private array $objectsByObjectId;
-    private array $objectsByInventoryNumber;
-    private array $ambiguousInventoryNumbers = [];
+    private array $objectsByObjectId = [];
+    private ?array $objectsByInventoryNumber = null;
     private array $objectRetrievalResults = [];
 
     public function __construct($entityManager, $qi, $creditConfig, $test, $debug, $update, $fullProcessing, $onlyOnlineRecords, $httpUtil, $maxFieldValueLength)
@@ -74,14 +73,47 @@ class Qi
 
     public function getObjectsByInventoryNumber(): array
     {
+        if ($this->objectsByInventoryNumber !== null) {
+            return $this->objectsByInventoryNumber;
+        }
+        $this->objectsByInventoryNumber = [];
+        $ambiguous = [];
+        foreach ($this->objectsByObjectId as $record) {
+            if (empty($record->object_number)) {
+                continue;
+            }
+            $key = strtolower($record->object_number);
+            if (isset($ambiguous[$key])) {
+                continue;
+            }
+            $existing = $this->objectsByInventoryNumber[$key] ?? null;
+            if ($existing !== null) {
+                echo 'WARNING: Qi objects ' . $existing->id . ' and ' . $record->id
+                    . ' have ambiguous inventory numbers (' . $existing->object_number
+                    . ' / ' . $record->object_number . '); automatic inventory matching skipped.' . PHP_EOL;
+                $ambiguous[$key] = true;
+                unset($this->objectsByInventoryNumber[$key]);
+            } else {
+                $this->objectsByInventoryNumber[$key] = $record;
+            }
+        }
         return $this->objectsByInventoryNumber;
+    }
+
+    public function objectRetrievalFailed(int $objectId): bool
+    {
+        return ($this->objectRetrievalResults[$objectId] ?? null) === false;
+    }
+
+    public function objectRetrievalAttempted(int $objectId): bool
+    {
+        return array_key_exists($objectId, $this->objectRetrievalResults);
     }
 
     public function retrieveAllObjects($recordsUpdatedSince): void
     {
         $this->objectsByObjectId = [];
-        $this->objectsByInventoryNumber = [];
-        $this->ambiguousInventoryNumbers = [];
+        $this->objectsByInventoryNumber = null;
         $this->objectRetrievalResults = [];
 
         try {
@@ -161,6 +193,8 @@ class Qi
                     $this->ensureObjectRetrieved($importedResource->getObjectId());
                 }
             }
+            // Resolve duplicate numbers using the final active records from this retrieval.
+            $this->getObjectsByInventoryNumber();
         } catch(Throwable $exception) {
             if($this->fullProcessing) {
                 $this->discardStagingTable();
@@ -172,13 +206,14 @@ class Qi
     /** A cached object is not a successful retrieval in the current run. */
     public function ensureObjectRetrieved(int $objectId): bool
     {
-        if($this->fullProcessing) {
-            return true;
-        }
-        if(array_key_exists($objectId, $this->objectRetrievalResults)) {
+        if($this->objectRetrievalAttempted($objectId)) {
             return $this->objectRetrievalResults[$objectId];
         }
+        return $this->fullProcessing || $this->refreshObject($objectId);
+    }
 
+    public function refreshObject(int $objectId): bool
+    {
         // Failed checks also remain recorded until the next run, avoiding repeated slow requests.
         $this->objectRetrievalResults[$objectId] = false;
         try {
@@ -365,9 +400,10 @@ class Qi
         }
     }
 
-    private function storeObjects(object $objectsPage, bool $indexObjects = true): void
+    private function storeObjects(object $objectsPage, bool $activeCache = true): void
     {
         $skippedRecordCount = 0;
+        $table = $activeCache ? self::CACHE_TABLE : self::STAGING_TABLE;
         foreach($objectsPage->records as $record) {
             $objectId = $this->getValidObjectId($record);
             if($objectId === null) {
@@ -376,8 +412,8 @@ class Qi
             }
             $record->id = $objectId;
 
-            $this->storeCachedObject($record);
-            if($indexObjects) {
+            $this->storeCachedObject($record, $table);
+            if($activeCache) {
                 $this->extractRecord($record);
             }
             $this->objectRetrievalResults[$objectId] = true;
@@ -387,43 +423,31 @@ class Qi
         }
     }
 
-    private function extractRecord($record): void
+    private function extractRecord(object $record): void
     {
-        // Replace old lookup entries too when a refreshed object changes number or goes offline.
-        $objectId = intval($record->id);
-        $previous = $this->objectsByObjectId[$objectId] ?? null;
-        if(!empty($previous->object_number)) {
-            $previousKey = strtolower($previous->object_number);
-            if(($this->objectsByInventoryNumber[$previousKey]->id ?? null) === $objectId) {
-                unset($this->objectsByInventoryNumber[$previousKey]);
-            }
-        }
-        unset($this->objectsByObjectId[$objectId]);
-        if(!$this->onlyOnlineRecords || (string) ($record->online ?? '') === '1') {
-            $this->objectsByObjectId[intval($record->id)] = $record;
-            if(!empty($record->object_number)) {
-                $key = strtolower($record->object_number);
-                $existing = $this->objectsByInventoryNumber[$key] ?? null;
-                if($existing !== null && (int) $existing->id !== (int) $record->id
-                    && $existing->object_number !== $record->object_number) {
-                    $this->ambiguousInventoryNumbers[$key] = true;
-                    unset($this->objectsByInventoryNumber[$key]);
-                    echo 'WARNING: Qi objects ' . $existing->id . ' and ' . $record->id
-                        . ' have inventory numbers differing only by case (' . $existing->object_number
-                        . ' / ' . $record->object_number . '); automatic inventory matching skipped.' . PHP_EOL;
-                }
-                if(!isset($this->ambiguousInventoryNumbers[$key])) {
-                    $this->objectsByInventoryNumber[$key] = $record;
-                }
-            } else {
+        $objectId = $record->id;
+        $previousKey = strtolower($this->objectsByObjectId[$objectId]->object_number ?? '');
+        $key = '';
+        if (!empty($record->deleted) || ($this->onlyOnlineRecords && (string) ($record->online ?? '') !== '1')) {
+            unset($this->objectsByObjectId[$objectId]);
+        } else {
+            $this->objectsByObjectId[$objectId] = $record;
+            $key = strtolower($record->object_number ?? '');
+            if (empty($record->object_number)) {
                 echo 'Error: Qi record ' . $record->id . ' has no inventory number' . PHP_EOL;
             }
         }
+
+        if ($key !== $previousKey) {
+            // A deletion or rename can make an ambiguous number unique again.
+            $this->objectsByInventoryNumber = null;
+        } elseif (isset($this->objectsByInventoryNumber[$key])) {
+            $this->objectsByInventoryNumber[$key] = $record;
+        }
     }
 
-    private function storeCachedObject($record): void
+    private function storeCachedObject($record, string $table): void
     {
-        $table = $this->fullProcessing ? self::STAGING_TABLE : self::CACHE_TABLE;
         $sql = 'INSERT INTO ' . $table . ' (object_id, metadata) '
             . 'VALUES (:object_id, :metadata) '
             . 'ON DUPLICATE KEY UPDATE metadata = VALUES(metadata)';
@@ -443,7 +467,8 @@ class Qi
         }
     }
 
-    private function ping(): void
+    /** Verifies the connection and reconnects it, so a following write cannot fail on an idle timeout. */
+    public function ping(): void
     {
         $connection = $this->entityManager->getConnection();
         try {
@@ -585,7 +610,7 @@ class Qi
         return $result;
     }
 
-    public function updateMetadata($qiImage, $resource, $rsFields, $qiImportMapping, $qiLinkDamsPrefix, $addLinkDams, $reindexUrl): void
+    public function updateMetadata($qiImage, $resource, $rsFields, $qiImportMapping, $qiLinkDamsPrefix, $addLinkDams, $reindexUrl): bool
     {
         $resourceId = $resource['ref'];
         $record = [];
@@ -649,9 +674,12 @@ class Qi
                 'id' => $qiImage['id'],
                 'record' => $record
             ];
-            self::putMetadata($data);
+            if ($this->putMetadata($data) === false) {
+                return false;
+            }
             $this->httpUtil->get($reindexUrl);
         }
+        return true;
     }
 
     public function updateResourceSpaceData($object, $resource, $resourceId, $rsFields, $rsImportMapping, $rsFullDataFields, $qiUrl, ResourceSpace $resourceSpace): void
@@ -670,9 +698,12 @@ class Qi
 
             $jsonObject = new JsonObject($object);
             foreach ($rsImportMapping as $fieldName => $field) {
+                $fieldId = $rsFields[$fieldName] ?? null;
+                if ($fieldId === null || $fieldId === $rsFields['inventorynumber'] || $fieldId === $rsFields['linkcms']) {
+                    continue;
+                }
                 $qiFieldData = $this->getFieldData($jsonObject, $fieldName, $field);
                 if ($qiFieldData !== null) {
-                    $fieldId = $rsFields[$fieldName];
                     $fetchFullData = false;
                     if(array_key_exists($fieldId, $resource)) {
                         if(!empty($resource[$fieldId]) && strlen($resource[$fieldId]) >= 180) {

@@ -41,7 +41,13 @@ The database user running the connector therefore needs permission to create, dr
 
 Partial runs also save every freshly retrieved Qi object to `qi_object`. This includes individual object refreshes for recent imports, so their images do not disappear from the local view when the two-week refresh window expires. Full runs continue writing to staging until the complete cache is ready.
 
-Before a partial run creates a first link or queues a new image import, it retrieves the target Qi object if that object has not already been successfully retrieved during the same run. Objects returned by the changed-object query or the recent-import refresh count as retrieved; loading the local cache does not. The refreshed images and inventory-number match are checked before proceeding. An existing RS link always takes priority over filename matches or a pending first import, regardless of image order. Each object is requested at most once individually per run, including failed requests. A failed request, empty or mismatched response, unavailable object or changed inventory match postpones the new link/import until a later run. Full runs make no extra requests for this check. Existing successful link history continues to block reimports.
+The local cache keeps Qi's `deleted` flag. Qi returns this flag even when `get_fields` does not list it, so the connector requests the configured fields unchanged. A set flag (for example `"2"`) excludes the object from inventory matching, image transfers, metadata updates and reindex requests, regardless of `only_online_records`. A missing, null, empty or zero flag allows the normal online and inventory checks. A deletion received during a partial run takes effect in that run. An active object can use the same inventory number as a deleted object. A later active response makes a restored object eligible again. Import registrations retain their history.
+
+With `update: false`, the connector reads ResourceSpace and Qi and refreshes its local Qi cache. Image transfers, metadata writes, import registrations and Qi reindex requests require `update: true`.
+
+Partial runs verify new link and upload targets before writing image or ResourceSpace metadata. A target already returned by the changed-object query or the recent-import refresh counts as verified. For a target known only from the local cache, the connector requests it once and checks its current images and inventory number. An existing RS link takes priority over filename matches or a pending first import. A failed request, empty or mismatched response, unavailable object or changed inventory match postpones the new link or upload. Full runs use the completed snapshot for this check. Existing successful link history continues to block reimports.
+
+For recent pending links, the connector requests a reindex after confirming that the object is active and its number still matches. If any expected photo is missing from the snapshot, a successful reindex triggers one further read of that object before linking. This lets a photo made visible by reindexing receive its Link DAMS in the same run.
 
 ## Weekly schedule (operator only)
 
@@ -61,9 +67,15 @@ The five-minute FTP-folder job can retain its existing schedule. It moves queued
 
 ## Inventory-number matching
 
-ResourceSpace inventory numbers and Qi object numbers are compared without distinguishing uppercase and lowercase A-Z, for every prefix (for example `S`, `DMK`, `TB` and `P`). Only internal lookup and grouping keys are lowercased; source values retain their spelling. Existing metadata synchronization and exclusion rules keep their existing behavior.
+Enter one or more inventory numbers in the ResourceSpace free-text field, in the desired order. With `A, B`, the connector links or queues the same photo on both matching Qi objects. Each photo receives its ResourceSpace credits and other configured image metadata. The connector keeps the existing filename sort order for each Qi object.
 
-If two different Qi objects have numbers that differ only in letter case, automatic matching for that number is skipped with a warning rather than choosing an arbitrary object. Comma-separated values are still treated as one value; this change does not add multi-object linking or alter the existing import-history policy.
+A comma inside matching round parentheses belongs to the inventory number. For example, `B543/32 (Sm.1468.A, Sm.1468.B), S96/36` links the photo to two objects. The first number includes the entire parenthesized text. Outside parentheses, a comma always separates two entries. To link an old Qi object whose number contains such a comma, first correct its number in Qi and enter the corrected number in ResourceSpace.
+
+Only the first position supplies metadata and Link CMS to ResourceSpace. With `A, B`, this happens when the image is found on object A or successfully queued for A. Changing the order to `B, A` makes B the source. If the first position is empty, excluded, deleted, missing in Qi, ambiguous, or its retrieval fails, the connector leaves the existing ResourceSpace fields alone. Other matching objects can still receive the image. Import mappings cannot overwrite the inventory-number field.
+
+Spaces around each number, including non-breaking spaces, are ignored. Matching and duplicate detection ignore ASCII letter case and preserve the spelling of the source values. Excluded prefixes are checked on each individual number using the configured case. If two Qi objects share the same number, including a case-only difference, the connector skips that number. For long lists the connector reads the full ResourceSpace field before matching.
+
+Removing B stops further image synchronization from ResourceSpace for B. A file already queued for B can still arrive in Qi. If its Link DAMS back to ResourceSpace was pending when B was removed, the connector leaves it unfilled. Existing images, links and import history are retained. Both full and partial runs apply this rule.
 
 ## Import safety
 
@@ -75,12 +87,15 @@ A ResourceSpace resource that was successfully linked to a Qi object is never au
 - An existing correct RS link without an import registration is recorded when observed, so it is protected in future runs as well.
 - Pending first imports remain reserved. For up to two weeks the connector can finish their initial link. After that, or when successful history already exists for the pair, it reports manual review instead of reindexing, relinking or automatically uploading another copy.
 - A first import or first filename-based link remains possible for a pair without an active registration or successful history. History on another Qi object does not block a new pair.
+- The connector creates a `downloads/` subdirectory inside `tmp_ftp_folder` on the first upload. It downloads the photo there and checks the image dimensions and file size. Once the checks pass, it renames the file to its normal name in `ftp_folder`, or places it in the numbered waiting directory if another photo is ahead of it. The FTP job only collects files from numbered directories, so it skips `downloads/`. Failed downloads and unreadable images are logged and discarded so a later run can retry the pair.
+- Keep `tmp_ftp_folder` and `ftp_folder` on the same filesystem mount. Both jobs check the actual destination before moving a file. If they cannot safely rename it, a new upload is skipped without an import registration and a previously queued file stays in its waiting directory.
+- On Linux the check also reads `/proc/self/mountinfo` to detect separate mounts with the same device number. If the process is killed during a download, the unfinished file may remain in `tmp_ftp_folder/downloads/` and is ignored by the FTP job.
 
 This uses the existing tables and does not require a schema migration. The partial-run check above adds a Qi request only for an object that needs a new link/import and has not yet been retrieved during that run. Preserve the active registrations and historical archive when cleaning up duplicates. An intentional reimport of a previously linked pair requires a separate, explicit operator action; the connector has no automatic reset.
 
 ### Applying the change and cleaning up (operator only)
 
-Apply the updated `src/Command/ProcessCommand.php` and `src/Qi/Qi.php` before cleaning up Qi. Coordinate the change with running connector jobs. Files already queued in the FTP or temporary import folder by the previous code can still be ingested by Qi; an operator must inspect and resolve those queues as needed. This change does not remove queued files or existing Qi duplicates.
+Deploy the updated connector files together before cleaning up Qi. Coordinate the change with running connector jobs. Files already queued in the FTP or temporary import folder by the previous code can still be ingested by Qi; an operator must inspect and resolve those queues as needed. This change does not remove queued files or existing Qi duplicates.
 
 Then remove the extra image associations from each Qi object, leaving one image with the correct RS link per resource. Merely clearing the Link DAMS field is not the same as removing an extra image association. Either an older or newer image can be kept; compare its quality and metadata before choosing. Keep the corresponding rows in `resource` and `unlinked_resource` intact.
 
@@ -88,7 +103,7 @@ All production deployment, queue inspection and Qi cleanup are manual operator w
 
 ### Offline regression tests
 
-The standalone tests use in-memory database and HTTP fixtures. They load source classes directly and do not load Composer, Symfony, application configuration, environment files or real clients.
+The standalone tests use in-memory database and HTTP fixtures and a local temporary directory for the file-copy test. They load source classes directly without starting Symfony or reading application configuration.
 
 ```sh
 php -n -d allow_url_fopen=0 -d disable_functions=curl_init,curl_exec,fsockopen,pfsockopen,stream_socket_client,exec,shell_exec,system,passthru,proc_open,popen,mail tests/import_safety.php

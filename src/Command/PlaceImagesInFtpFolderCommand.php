@@ -2,7 +2,7 @@
 
 namespace App\Command;
 
-use App\Util\StringUtil;
+use App\Util\ImageQueue;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
 use Symfony\Component\Console\Output\OutputInterface;
@@ -60,8 +60,9 @@ class PlaceImagesInFtpFolderCommand extends Command
                                         chown($ftpFolder, $ftpUser);
                                         chgrp($ftpFolder, $ftpGroup);
                                     }
-                                    if(!rename($filePath, $targetFile)) {
+                                    if (!ImageQueue::move($filePath, $targetFile)) {
                                         echo 'Error moving ' . $filePath . ' to ' . $targetFile . PHP_EOL;
+                                        break;
                                     }
                                 }
                                 if($this->debug) {
@@ -71,7 +72,7 @@ class PlaceImagesInFtpFolderCommand extends Command
                             break;
                         }
                     }
-                    if(count(glob($path . '/*')) == 0) {
+                    if (scandir($path) === ['.', '..']) {
                         if($this->update) {
                             rmdir($path);
                         }

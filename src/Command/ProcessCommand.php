@@ -6,6 +6,7 @@ use App\Entity\Resource;
 use App\Qi\Qi;
 use App\ResourceSpace\ResourceSpace;
 use App\Util\HttpUtil;
+use App\Util\ImageQueue;
 use App\Util\StringUtil;
 use DateTime;
 use Doctrine\ORM\EntityManagerInterface;
@@ -20,6 +21,8 @@ use Symfony\Component\DependencyInjection\ParameterBag\ParameterBagInterface;
 
 class ProcessCommand extends Command
 {
+    private const DOWNLOAD_SUBDIRECTORY = 'downloads';
+
     private ParameterBagInterface $params;
     private EntityManagerInterface $entityManager;
     private bool $update;
@@ -45,7 +48,7 @@ class ProcessCommand extends Command
     private array $qiImportMapping;
 
     private array $resourcesByResourceId;
-    private array $resourcesByInventoryNumber;
+    private array $inventoryNumbersByResourceId;
     private array $resourcesByFilename;
     private array $objectsByObjectId;
     private array $objectsByInventoryNumber;
@@ -155,16 +158,17 @@ class ProcessCommand extends Command
         $importedResourcesObjects = $this->entityManager->createQueryBuilder()
             ->select('r')
             ->from(Resource::class, 'r')
+            // Doctrine hydrates one entity per pair even when the table contains duplicate rows.
+            ->orderBy('r.linked', 'DESC')
 //            ->where('r.importTimestamp > :oneMonthAgo')
 //            ->setParameter('oneMonthAgo', $oneMonthAgo)
             ->getQuery()
             ->getResult();
-        $this->initializeImportTracking($importedResourcesObjects);
-
         $this->resourceSpace = new ResourceSpace($rsConfig['api'], $this->httpUtil);
         $allResources = $this->resourceSpace->getAllResources(urlencode($rsConfig['search_query']));
         $this->storeResources($allResources, $rsLinkWithCmsValues, $allowedExtensions, $allowedFiletypes, $forbiddenInventoryNumberPrefixes, $forbiddenFilenamePostfixes);
-        echo count($this->resourcesByResourceId) . ' resources total for ' . count($this->resourcesByInventoryNumber) . ' unique inventory numbers.' . PHP_EOL;
+        echo count($this->resourcesByResourceId) . ' resources total for ' . count($this->resourcesByFilename) . ' unique inventory numbers.' . PHP_EOL;
+        $this->initializeImportTracking($importedResourcesObjects);
 
         $this->qi = new Qi($this->entityManager, $qiConfig, $creditConfig, $test, $this->debug, $this->update, $this->fullProcessing, $onlyOnlineRecords, $this->httpUtil, $maxFieldValueLength);
         $this->qi->retrieveAllObjects($recordsUpdatedSince);
@@ -178,6 +182,9 @@ class ProcessCommand extends Command
         }
 
         $this->linkedResources = [];
+
+        // An individual lookup for a new photo can also invalidate existing links on that object.
+        $this->refreshNewImportTargets();
 
         // Missing Qi data must never erase the history that prevents duplicate imports.
         $this->reportMissingLinks();
@@ -204,22 +211,11 @@ class ProcessCommand extends Command
         $this->loadPreviouslyLinkedResources();
         foreach($importedResourcesObjects as $importedResource) {
             $key = $this->resourceKey($importedResource->getResourceId(), $importedResource->getObjectId());
-            $this->importedResources[$key] = $importedResource;
             if($importedResource->getLinked() > 0) {
                 $this->previouslyLinkedResources[$key] = true;
             }
-        }
-
-        $indexedObjects = [];
-        $twoWeeksAgo = new DateTime('-2 weeks');
-        foreach($this->importedResources as $key => $importedResource) {
-            if($importedResource->getLinked() === 0 && $importedResource->getImportTimestamp() >= $twoWeeksAgo
-                && !isset($this->previouslyLinkedResources[$key])
-                && !array_key_exists($importedResource->getObjectId(), $indexedObjects)) {
-                if($this->update) {
-                    $this->httpUtil->get($this->qiReindexUrl . $importedResource->getObjectId());
-                    $indexedObjects[$importedResource->getObjectId()] = true;
-                }
+            if (!isset($this->importedResources[$key]) || $importedResource->getLinked() > $this->importedResources[$key]->getLinked()) {
+                $this->importedResources[$key] = $importedResource;
             }
         }
     }
@@ -236,93 +232,122 @@ class ProcessCommand extends Command
         $result->free();
     }
 
+    private function refreshNewImportTargets(): void
+    {
+        if ($this->fullProcessing) {
+            return;
+        }
+        foreach ($this->inventoryNumbersByResourceId as $resourceId => $numbers) {
+            foreach ($numbers as $number) {
+                $object = $this->objectsByInventoryNumber[strtolower($number)] ?? null;
+                if ($object !== null) {
+                    $this->checkNewImportTarget($object, $number, $resourceId);
+                }
+            }
+        }
+    }
+
+    private function checkNewImportTarget(object $object, string $number, int $resourceId): ?object
+    {
+        $id = (int) $object->id;
+        if ($this->fullProcessing || $this->qi->objectRetrievalAttempted($id)) {
+            return $this->qi->objectRetrievalFailed($id) ? null : $object;
+        }
+        $key = $this->resourceKey($resourceId, $id);
+        if (isset($this->importedResources[$key]) || isset($this->previouslyLinkedResources[$key])
+            || $this->findResourceLink($this->qiImages[$id], $resourceId) !== null) {
+            return $object;
+        }
+        return $this->getObjectForNewLink($object, $number);
+    }
+
     private function offloadResources(): void
     {
-        foreach ($this->resourcesByFilename as $invNr => $resourcesByEnding) {
-            foreach($resourcesByEnding as $ending => $resources) {
-                foreach ($resources as $resourceId => $resource) {
-                    $inventoryNumber = trim($resource[$this->rsFields['inventorynumber']]);
-                    if (empty($inventoryNumber)) {
+        foreach ($this->resourcesByFilename as $inventoryNumberKey => $resourcesByEnding) {
+            foreach ($resourcesByEnding as $resources) {
+                foreach ($resources as $resourceId => $position) {
+                    $inventoryNumber = $this->inventoryNumbersByResourceId[$resourceId][$position];
+                    $object = $this->objectsByInventoryNumber[$inventoryNumberKey] ?? null;
+                    if ($object === null) {
+                        echo 'Skipping inventory number ' . $inventoryNumber . ' for resource ' . $resourceId . ': no unique Qi object found.' . PHP_EOL;
                         continue;
                     }
-                    $inventoryNumberKey = strtolower($inventoryNumber);
-                    if (!array_key_exists($inventoryNumberKey, $this->objectsByInventoryNumber)) {
-                        echo 'Skipping resource ' . $resourceId . ' as there are no objects with this inventory number.' . PHP_EOL;
+                    if ($this->qi->objectRetrievalFailed($object->id)) {
+                        echo 'WARNING: Deferring processing of resource ' . $resourceId . ' for object ' . $object->id . ' after a failed Qi retrieval.' . PHP_EOL;
                         continue;
                     }
 
-                    $object = $this->objectsByInventoryNumber[$inventoryNumberKey];
-                    $key = $this->resourceKey($resourceId, (int) $object->id);
-                    if (array_key_exists($key, $this->linkedResources)) {
-                        echo 'Skipping resource ' . $resourceId . ' as it is already linked in Qi.' . PHP_EOL;
-                        continue;
-                    }
-                    $rsFilename = $resource[$this->rsFields['originalfilename']];
-                    $hasMatchingImage = false;
-
-                    // The active registration also reserves pending imports. Successful
-                    // history additionally blocks reimport and filename-based relinking.
-                    $resourceIsLinked = isset($this->importedResources[$key]) || isset($this->previouslyLinkedResources[$key]);
-
-                    if(!$resourceIsLinked) {
-                        $existingImage = $this->findResourceLink($this->qiImages[$object->id], $resourceId);
-                        if($existingImage === null) {
-                            $object = $this->getObjectForNewLink($object, $inventoryNumber);
-                            if($object === null) {
-                                continue;
-                            }
-                            $existingImage = $this->findResourceLink($this->qiImages[$object->id], $resourceId);
-                        }
-                        // Check all existing RS links before considering any filename match.
-                        if($existingImage !== null) {
-                            if($this->update) {
-                                $this->linkManuallyImportedImage($object, $inventoryNumber, $existingImage, $resourceId);
-                            }
-                            $resourceIsLinked = true;
-                        }
-                    }
-
-                    foreach ($this->qiImages[$object->id] as $id => $image) {
-                        if ($this->qi->hasLinkDams($image)) {
-                            //Update metadata for images that were automatically imported from ResourceSpace to Qi
-                            if ($image['link_dams'] === $this->qiLinkDamsPrefix . $resourceId) {
-                                $hasMatchingImage = true;
-                                $this->qi->updateMetadata($image, $resource, $this->rsFields, $this->qiImportMapping, $this->qiLinkDamsPrefix,
-                                    false, $this->qiReindexUrl . $object->id);
-                            }
-                        } else if (!$resourceIsLinked && array_key_exists('filename', $image)) {
-                            //Link older images in Qi that once were manually copied from ResourceSpace to Qi
-                            $fromRS = true;
-                            if (!array_key_exists('media_folder_id', $image)) {
-                                $fromRS = false;
-                            } else if (!in_array($image['media_folder_id'], $this->qiMediaFolderIds)) {
-                                $fromRS = false;
-                            }
-                            if (!$fromRS) {
-                                if ($this->filenamesMatch($resourceId, $rsFilename, $image['filename'])) {
-                                    $hasMatchingImage = true;
-                                    echo 'Found matching image ' . $resourceId . ' for object ' . $object->id . ' (inv ' . $inventoryNumber . ')' . PHP_EOL;
-                                    if($this->update) {
-                                        $this->qi->updateMetadata($image, $resource, $this->rsFields, $this->qiImportMapping, $this->qiLinkDamsPrefix,
-                                            true, $this->qiReindexUrl . $object->id);
-                                        $this->linkManuallyImportedImage($object, $inventoryNumber, $image, $resourceId);
-                                    }
-                                    $resourceIsLinked = true;
-                                }
-                            }
-                        }
-                    }
-                    if ($hasMatchingImage) {
-                        $this->qi->updateResourceSpaceData($object, $resource, $resourceId, $this->rsFields, $this->rsImportMapping, $this->rsFullDataFields, $this->qiUrl, $this->resourceSpace);
-                    } else if (!$resourceIsLinked) {
-                        $this->checkAndUploadImage($object, $inventoryNumber, $resource, $resourceId);
-                    } else if (isset($this->previouslyLinkedResources[$key]) && !isset($this->importedResources[$key])) {
-                        echo 'WARNING: Resource ' . $resourceId . ' was previously linked to object ' . $object->id
-                            . '; automatic import and relinking are blocked. Manual review required.' . PHP_EOL;
+                    $resource = $this->resourcesByResourceId[$resourceId];
+                    $hasImage = $this->offloadResourceImage($object, $inventoryNumber, $resource);
+                    if ($position === 0 && $hasImage && $this->update) {
+                        // The partial-run check may have refreshed the object and its metadata.
+                        $source = $this->objectsByInventoryNumber[$inventoryNumberKey];
+                        $this->qi->updateResourceSpaceData($source, $resource, $resourceId, $this->rsFields, $this->rsImportMapping, $this->rsFullDataFields, $this->qiUrl, $this->resourceSpace);
                     }
                 }
             }
         }
+    }
+
+    /** Whether the resource's image was found or successfully queued on this object. */
+    private function offloadResourceImage(object $object, string $inventoryNumber, array $resource): bool
+    {
+        $resourceId = (int) $resource['ref'];
+        $key = $this->resourceKey($resourceId, (int) $object->id);
+        if (isset($this->linkedResources[$key])) {
+            return true;
+        }
+
+        $object = $this->checkNewImportTarget($object, $inventoryNumber, $resourceId);
+        if ($object === null) {
+            return false;
+        }
+        $registered = isset($this->importedResources[$key]) || isset($this->previouslyLinkedResources[$key]);
+
+        // An existing Link DAMS takes priority over any filename match, regardless of image order.
+        $hasMatchingImage = false;
+        $reindexUrl = $this->qiReindexUrl . $object->id;
+        foreach ($this->qiImages[$object->id] as $image) {
+            if (($image['link_dams'] ?? null) !== $this->qiLinkDamsPrefix . $resourceId) {
+                continue;
+            }
+            if (!$registered && $this->update) {
+                $this->linkManuallyImportedImage($object, $inventoryNumber, $image, $resourceId);
+                $registered = true;
+            }
+            $hasMatchingImage = true;
+            $this->qi->updateMetadata($image, $resource, $this->rsFields, $this->qiImportMapping, $this->qiLinkDamsPrefix, false, $reindexUrl);
+        }
+        if ($hasMatchingImage) {
+            return true;
+        }
+        if ($registered) {
+            if (isset($this->previouslyLinkedResources[$key]) && !isset($this->importedResources[$key])) {
+                echo 'WARNING: Resource ' . $resourceId . ' was previously linked to object ' . $object->id
+                    . '; automatic import and relinking are blocked. Manual review required.' . PHP_EOL;
+            }
+            return false;
+        }
+
+        // Older manually copied images can be linked by filename outside the automatic import folders.
+        foreach ($this->qiImages[$object->id] as $id => $image) {
+            if ($this->qi->hasLinkDams($image) || !isset($image['filename'])
+                || (isset($image['media_folder_id']) && in_array($image['media_folder_id'], $this->qiMediaFolderIds))) {
+                continue;
+            }
+            if ($this->filenamesMatch($resourceId, $resource[$this->rsFields['originalfilename']], $image['filename'])) {
+                echo 'Found matching image ' . $resourceId . ' for object ' . $object->id . ' (inv ' . $inventoryNumber . ')' . PHP_EOL;
+                if ($this->update) {
+                    if (!$this->qi->updateMetadata($image, $resource, $this->rsFields, $this->qiImportMapping, $this->qiLinkDamsPrefix, true, $reindexUrl)) {
+                        return false;
+                    }
+                    $this->qiImages[$object->id][$id]['link_dams'] = $this->qiLinkDamsPrefix . $resourceId;
+                    $this->linkManuallyImportedImage($object, $inventoryNumber, $image, $resourceId);
+                }
+                return true;
+            }
+        }
+        return $this->checkAndUploadImage($object, $inventoryNumber, $resourceId);
     }
 
     private function findResourceLink(array $images, int $resourceId): ?array
@@ -335,115 +360,209 @@ class ProcessCommand extends Command
         return null;
     }
 
-    private function getObjectForNewLink(object $object, string $inventoryNumber): ?object
+    private function getObjectForNewLink(object $object, string $inventoryNumber, bool $afterReindex = false): ?object
     {
-        if($this->fullProcessing) {
-            return $object;
-        }
         $objectId = (int) $object->id;
-        if(!$this->qi->ensureObjectRetrieved($objectId)) {
-            echo 'WARNING: Deferring new links and imports for object ' . $objectId
-                . '; no successful Qi retrieval in this partial run.' . PHP_EOL;
-            return null;
+        if ($afterReindex || !$this->fullProcessing) {
+            $retrieved = $afterReindex ? $this->qi->refreshObject($objectId) : $this->qi->ensureObjectRetrieved($objectId);
+            if (!$retrieved) {
+                echo 'WARNING: Deferring new links and imports for object ' . $objectId
+                    . '; the Qi retrieval failed.' . PHP_EOL;
+                return null;
+            }
+            $this->objectsByObjectId = $this->qi->getObjectsByObjectId();
+            $this->objectsByInventoryNumber = $this->qi->getObjectsByInventoryNumber();
         }
-
-        $this->objectsByObjectId = $this->qi->getObjectsByObjectId();
-        $this->objectsByInventoryNumber = $this->qi->getObjectsByInventoryNumber();
         $freshObject = $this->objectsByObjectId[$objectId] ?? null;
         $matchingObject = $this->objectsByInventoryNumber[strtolower($inventoryNumber)] ?? null;
+        if ($freshObject === null) {
+            unset($this->qiImages[$objectId]);
+        } elseif ($freshObject !== $object) {
+            $this->qiImages[$objectId] = $this->qi->getMediaInfos($freshObject, $this->qiImportMapping, $this->qiMappingToSelf);
+        }
         if($freshObject === null || (int) ($matchingObject->id ?? 0) !== $objectId) {
             echo 'WARNING: Deferring new links and imports for object ' . $objectId
                 . '; the refreshed object is unavailable or no longer matches inventory number ' . $inventoryNumber . '.' . PHP_EOL;
             return null;
         }
-        $this->qiImages[$objectId] = $this->qi->getMediaInfos($freshObject, $this->qiImportMapping, $this->qiMappingToSelf);
         return $freshObject;
     }
 
-    private function checkAndUploadImage($object, $inventoryNumber, $resource, $resourceId): void
+    private function checkAndUploadImage(object $object, string $inventoryNumber, int $resourceId): bool
     {
-        $key = $this->resourceKey($resourceId, (int) $object->id);
+        $objectId = (int) $object->id;
+        $key = $this->resourceKey($resourceId, $objectId);
         if (isset($this->importedResources[$key]) || isset($this->previouslyLinkedResources[$key])) {
-            echo 'Skipping resource ' . $resourceId . ' for object ' . $object->id
+            echo 'Skipping resource ' . $resourceId . ' for object ' . $objectId
                 . ' because it already has an import registration or successful link history.' . PHP_EOL;
-            return;
+            return false;
         }
-        echo 'Checking if resource ' . $resourceId . ' is to be uploaded to object ' . $object->id . ' (inventory number ' . $inventoryNumber . ')' . PHP_EOL;
+        echo 'Checking if resource ' . $resourceId . ' is to be uploaded to object ' . $objectId . ' (inventory number ' . $inventoryNumber . ')' . PHP_EOL;
         $allImages = $this->resourceSpace->getAllImages($resourceId);
+        if (!is_array($allImages)) {
+            echo 'WARNING: Could not retrieve the image sizes for resource ' . $resourceId . '.' . PHP_EOL;
+            return false;
+        }
         foreach ($this->fileSizes as $fileSize) {
-            $found = false;
             foreach ($allImages as $image) {
-                if ($image['size_code'] === $fileSize) {
-                    $found = true;
-                    $filename = $object->id . '-1.' . strtolower($image['extension']);
-                    echo 'Uploading resource ' . $resourceId . ' to ' . $filename . ' (inventory number ' . $inventoryNumber . ').' . PHP_EOL;
-                    if ($this->update) {
-                        if (!is_dir($this->ftpFolder)) {
-                            mkdir($this->ftpFolder, 0700, true);
-                            chown($this->ftpFolder, $this->ftpUser);
-                            chgrp($this->ftpFolder, $this->ftpGroup);
-                        }
-
-                        //Put additional images in a temporary directory so they do not overwrite each other.
-                        //These images are processed by PlaceImagesInFtpFolderCommand
-                        //TODO check if '-2' '-3' etc doesn't simply work as well
-                        if(file_exists($this->ftpFolder . $filename)) {
-                            if(!is_dir($this->tmpFtpFolder)) {
-                                mkdir($this->tmpFtpFolder, 0700, true);
-                                chown($this->tmpFtpFolder, $this->ftpUser);
-                                chgrp($this->tmpFtpFolder, $this->ftpGroup);
-                            }
-                            $fileDir = $this->tmpFtpFolder . $object->id . '/';
-                            if(is_dir($fileDir)) {
-                                $i = 0;
-                                do {
-                                    $path = $fileDir . $i . '.' . strtolower($image['extension']);
-                                    $i++;
-                                } while (file_exists($path));
-                            } else {
-                                mkdir($fileDir, 0700, true);
-                                chown($fileDir, $this->ftpUser);
-                                chgrp($fileDir, $this->ftpGroup);
-                                $path = $fileDir . '0.' . strtolower($image['extension']);
-                            }
-                        } else {
-                            $path = $this->ftpFolder . $filename;
-                        }
-                        if(copy($image['url'], $path)) {
-                            chown($path, $this->ftpUser);
-                            chgrp($path, $this->ftpGroup);
-                            chmod($path, 0600);
-
-                            //Clear the file status cache to ensure we're not getting wrong filesize value
-                            clearstatcache(true, $path);
-
-                            $resourceObject = new Resource();
-                            $resourceObject->setImportTimestamp(new DateTime());
-                            $resourceObject->setResourceId($resourceId);
-                            $resourceObject->setObjectId($object->id);
-                            $resourceObject->setInventoryNumber($inventoryNumber);
-                            $resourceObject->setOriginalFilename($filename);
-                            $size = getimagesize($path);
-                            $resourceObject->setWidth($size[0]);
-                            $resourceObject->setHeight($size[1]);
-                            $resourceObject->setFilesize(filesize($path));
-                            $resourceObject->setLinked(0);
-                            $this->entityManager->persist($resourceObject);
-                            $this->importedResources[$key] = $resourceObject;
-                            $this->entityManager->flush();
-
-                            $this->qi->updateResourceSpaceData($object, $resource, $resourceId, $this->rsFields, $this->rsImportMapping, $this->rsFullDataFields, $this->qiUrl, $this->resourceSpace);
-                        } else {
-                            echo 'Error downloading resource ' . $resourceId . ' to ' . $path . ' (inventory number ' . $inventoryNumber . ').' . PHP_EOL;
-                        }
-                    }
-                    break;
+                if (($image['size_code'] ?? null) === $fileSize && !empty($image['extension']) && !empty($image['url'])) {
+                    $extension = strtolower($image['extension']);
+                    echo 'Uploading resource ' . $resourceId . ' to ' . $objectId . '-1.' . $extension . ' (inventory number ' . $inventoryNumber . ').' . PHP_EOL;
+                    return $this->update && $this->queueImage($image['url'], $extension, $objectId, $resourceId, $inventoryNumber);
                 }
             }
-            if ($found) {
-                break;
+        }
+        return false;
+    }
+
+    private function queueImage(string $url, string $extension, int $objectId, int $resourceId, string $inventoryNumber): bool
+    {
+        $download = $this->createDownloadFile();
+        if ($download === false) {
+            echo 'Error creating a temporary download in ' . $this->tmpFtpFolder . self::DOWNLOAD_SUBDIRECTORY
+                . ' for resource ' . $resourceId . ' on object ' . $objectId . '.' . PHP_EOL;
+            return false;
+        }
+        try {
+            if (!@copy($url, $download)) {
+                echo 'Error downloading resource ' . $resourceId . ' for object ' . $objectId . ' (inventory number ' . $inventoryNumber . ').' . PHP_EOL;
+                return false;
+            }
+            clearstatcache(true, $download);
+            $size = @getimagesize($download);
+            $bytes = @filesize($download);
+            if ($size === false || $size[0] <= 0 || $size[1] <= 0 || $bytes === false || $bytes <= 0) {
+                echo 'WARNING: Unreadable image for resource ' . $resourceId . ' on object ' . $objectId
+                    . ' (inventory number ' . $inventoryNumber . '); skipping this upload.' . PHP_EOL;
+                return false;
+            }
+
+            $filename = $objectId . '-1.' . $extension;
+            $path = $this->imageQueuePath($objectId, $filename, $extension);
+            if ($path === null) {
+                return false;
+            }
+            if (!@chmod($download, 0600) || !@chgrp($download, $this->ftpGroup) || !@chown($download, $this->ftpUser)) {
+                echo 'Error setting FTP permissions for resource ' . $resourceId . ' on object ' . $objectId . '.' . PHP_EOL;
+                return false;
+            }
+            // The registration below is the only record of this upload, so verify the database first.
+            // Hours of HTTP-only work can precede this write and an idle connection would fail it.
+            $this->qi->ping();
+            if (!ImageQueue::move($download, $path)) {
+                echo 'Error queuing resource ' . $resourceId . ' for object ' . $objectId . ' at ' . $path . '.' . PHP_EOL;
+                return false;
+            }
+        } finally {
+            if (is_file($download)) {
+                unlink($download);
             }
         }
+
+        // Qi can pick up the file immediately. Use the details measured before it was queued.
+        $registration = new Resource();
+        $registration->setImportTimestamp(new DateTime());
+        $registration->setResourceId($resourceId);
+        $registration->setObjectId($objectId);
+        $registration->setInventoryNumber($inventoryNumber);
+        $registration->setOriginalFilename($filename);
+        $registration->setWidth($size[0]);
+        $registration->setHeight($size[1]);
+        $registration->setFilesize($bytes);
+        $registration->setLinked(0);
+        $this->entityManager->persist($registration);
+        $this->entityManager->flush();
+        $this->importedResources[$this->resourceKey($resourceId, $objectId)] = $registration;
+        return true;
+    }
+
+    private function createDownloadFile(): string|false
+    {
+        // Both configured paths have a trailing slash. Reject a nested path before creating any directories.
+        if (str_starts_with($this->tmpFtpFolder . self::DOWNLOAD_SUBDIRECTORY . '/', $this->ftpFolder)) {
+            echo 'The download directory must be outside ftp_folder.' . PHP_EOL;
+            return false;
+        }
+        if (!$this->ensureQueueDirectory($this->tmpFtpFolder)) {
+            return false;
+        }
+        $queueDirectory = realpath($this->tmpFtpFolder);
+        if ($queueDirectory === false) {
+            return false;
+        }
+        $workingDirectory = rtrim($queueDirectory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR . self::DOWNLOAD_SUBDIRECTORY;
+        $pickupDirectory = realpath($this->ftpFolder);
+        if ($pickupDirectory !== false) {
+            $pickupPrefix = rtrim($pickupDirectory, DIRECTORY_SEPARATOR) . DIRECTORY_SEPARATOR;
+            if (str_starts_with($workingDirectory . DIRECTORY_SEPARATOR, $pickupPrefix)) {
+                echo 'The download directory must be outside ftp_folder.' . PHP_EOL;
+                return false;
+            }
+            if (!ImageQueue::sameMount($queueDirectory, $pickupDirectory)) {
+                echo 'Cannot confirm that tmp_ftp_folder and ftp_folder are on the same mount.' . PHP_EOL;
+                return false;
+            }
+        }
+
+        if (is_link($workingDirectory) || !$this->ensureQueueDirectory($workingDirectory)) {
+            return false;
+        }
+        if (!ImageQueue::sameMount($queueDirectory, $workingDirectory)) {
+            echo 'Cannot confirm that the download directory and tmp_ftp_folder are on the same mount.' . PHP_EOL;
+            return false;
+        }
+        $download = @tempnam($workingDirectory, 'rs-qi-');
+        // tempnam can fall back to the system temp directory. Only write image data in the configured folder.
+        if ($download !== false && realpath(dirname($download)) !== $workingDirectory) {
+            unlink($download);
+            return false;
+        }
+        return $download;
+    }
+
+    private function imageQueuePath(int $objectId, string $filename, string $extension): ?string
+    {
+        if (!$this->ensureQueueDirectory($this->ftpFolder)) {
+            return null;
+        }
+        $direct = $this->ftpFolder . $filename;
+        $waiting = $this->tmpFtpFolder . $objectId . '/';
+        // Check the waiting files first: the mover may be publishing one into the FTP slot.
+        $hasWaitingFiles = is_dir($waiting) && glob($waiting . '*.' . $extension) !== [];
+        clearstatcache(true, $direct);
+        if (!$hasWaitingFiles && !file_exists($direct)) {
+            return $direct;
+        }
+        if (!$this->ensureQueueDirectory($waiting)) {
+            return null;
+        }
+        if (!ImageQueue::sameMount($waiting, $this->ftpFolder)) {
+            echo 'Error queuing ' . $filename . ': the waiting and FTP directories must be on the same mount.' . PHP_EOL;
+            return null;
+        }
+        $i = 0;
+        do {
+            $path = $waiting . $i . '.' . $extension;
+            $i++;
+        } while (file_exists($path));
+        return $path;
+    }
+
+    private function ensureQueueDirectory(string $directory): bool
+    {
+        if (is_dir($directory)) {
+            return true;
+        }
+        if (!@mkdir($directory, 0700, true)) {
+            if (is_dir($directory)) {
+                return true;
+            }
+            echo 'Error creating image queue directory ' . $directory . '.' . PHP_EOL;
+            return false;
+        }
+        chgrp($directory, $this->ftpGroup);
+        chown($directory, $this->ftpUser);
+        return true;
     }
 
     private function linkManuallyImportedImage($object, $inventoryNumber, $image, $resourceId): void
@@ -573,92 +692,127 @@ class ProcessCommand extends Command
     private function storeResources($allResources, $rsLinkWithCmsValues, $allowedExtensions, $allowedFiletypes, $forbiddenInventoryNumberPrefixes, $forbiddenFilenamePostfixes): void
     {
         $this->resourcesByResourceId = [];
-        $this->resourcesByInventoryNumber = [];
+        $this->inventoryNumbersByResourceId = [];
         $this->resourcesByFilename = [];
-        $tmpResourcesByFilename = [];
         foreach($allResources as $resource) {
-            $linkWithCms = $resource[$this->rsFields['linkwithcms']];
-            if(array_key_exists($linkWithCms, $rsLinkWithCmsValues)) {
-                if($this->debug) {
-                    echo 'Resource ' . $resource['ref'] . ' for inventory number ' . trim($resource[$this->rsFields['inventorynumber']]) . PHP_EOL;
-                }
-                $rsFilename = $resource[$this->rsFields['originalfilename']];
-                $extension = strtolower(pathinfo($rsFilename, PATHINFO_EXTENSION));
-
-                $fileExtension = '';
-                if(array_key_exists($this->rsFields['fileextension'], $resource)) {
-                    $fileExtension = $resource[$this->rsFields['fileextension']];
-                }
-
-                $filetype = '';
-                if(array_key_exists($this->rsFields['filetype'], $resource)) {
-                    $filetype = $resource[$this->rsFields['filetype']];
-                }
-
-                if (in_array($extension, $allowedExtensions) || in_array($fileExtension, $allowedExtensions) || in_array($filetype, $allowedFiletypes)) {
-                    $inventoryNumber = trim($resource[$this->rsFields['inventorynumber']]);
-                    if (!empty($inventoryNumber)) {
-                        $forbiddenInventoryNumber = false;
-                        foreach ($forbiddenInventoryNumberPrefixes as $prefix) {
-                            if (str_starts_with($inventoryNumber, $prefix)) {
-                                $forbiddenInventoryNumber = true;
-                                break;
-                            }
-                        }
-                        if (!$forbiddenInventoryNumber) {
-                            $forbiddenFilename = false;
-                            $filenameWithoutExtension = pathinfo($rsFilename, PATHINFO_FILENAME);
-                            foreach ($forbiddenFilenamePostfixes as $postfix) {
-                                if (str_ends_with($filenameWithoutExtension, $postfix)) {
-                                    $forbiddenFilename = true;
-                                    break;
-                                }
-                            }
-                            if (!$forbiddenFilename) {
-                                $resourceId = intval($resource['ref']);
-                                $this->resourcesByResourceId[$resourceId] = $resource;
-                                $inventoryNumberKey = strtolower($inventoryNumber);
-                                if (!array_key_exists($inventoryNumberKey, $this->resourcesByInventoryNumber)) {
-                                    $this->resourcesByInventoryNumber[$inventoryNumberKey] = [];
-                                }
-                                $this->resourcesByInventoryNumber[$inventoryNumberKey][] = $resource;
-
-                                // Sort the resources based on the postfix in their filename (_01, _01_ret, _01_det1, _01_retouche, _02, ..., _M01, _M02, ...)
-                                $ending = "9999999999999999999";
-                                if(preg_match('/^.*_M?[0-9]+_retouche[0-9]*$/', $filenameWithoutExtension)) {
-                                    $ending = preg_replace('/^.*_(M?[0-9]+_retouche[0-9]*)$/', '$1', $filenameWithoutExtension);
-                                } else if(preg_match('/^.*_M?[0-9]+_[rd]et[0-9]*$/', $filenameWithoutExtension)) {
-                                    $ending = preg_replace('/^.*_(M?[0-9]+_[rd]et[0-9]*)$/', '$1', $filenameWithoutExtension);
-                                } else if(preg_match('/^.*_M?[0-9]+$/', $filenameWithoutExtension)) {
-                                    $ending = preg_replace('/^.*_(M?[0-9]+)$/', '$1', $filenameWithoutExtension);
-                                }
-                                if(!array_key_exists($inventoryNumberKey, $tmpResourcesByFilename)) {
-                                    $tmpResourcesByFilename[$inventoryNumberKey] = [];
-                                }
-                                if(!array_key_exists($ending, $tmpResourcesByFilename[$inventoryNumberKey])) {
-                                    $tmpResourcesByFilename[$inventoryNumberKey][$ending] = [];
-                                }
-                                $tmpResourcesByFilename[$inventoryNumberKey][$ending][$resourceId] = $resource;
-                            } else {
-                                echo 'Resource ' . $resource['ref'] . ' has forbidden filename (' . $filenameWithoutExtension . ')' . PHP_EOL;
-                            }
-                        } else {
-                            echo 'Resource ' . $resource['ref'] . ' has forbidden inventory number (' . $inventoryNumber . ')' . PHP_EOL;
-                        }
-                    } else {
-                        echo 'Resource ' . $resource['ref'] . ' has no inventory number.' . PHP_EOL;
-                    }
-                } else if (empty($extension)) {
-                    echo 'Resource ' . $resource['ref'] . ' has no extension (' . $rsFilename . ')' . PHP_EOL;
-                } else {
-                    echo 'Resource ' . $resource['ref'] . ' has forbidden extension (' . $rsFilename . ')' . PHP_EOL;
+            $resourceId = (int) $resource['ref'];
+            if (!isset($rsLinkWithCmsValues[$resource[$this->rsFields['linkwithcms']] ?? ''])) {
+                continue;
+            }
+            $rsFilename = $resource[$this->rsFields['originalfilename']] ?? '';
+            $extension = strtolower(pathinfo($rsFilename, PATHINFO_EXTENSION));
+            $fileExtension = $resource[$this->rsFields['fileextension']] ?? '';
+            $filetype = $resource[$this->rsFields['filetype']] ?? '';
+            if (!in_array($extension, $allowedExtensions) && !in_array($fileExtension, $allowedExtensions) && !in_array($filetype, $allowedFiletypes)) {
+                echo 'Resource ' . $resourceId . ($extension === '' ? ' has no extension (' : ' has forbidden extension (') . $rsFilename . ')' . PHP_EOL;
+                continue;
+            }
+            $basename = pathinfo($rsFilename, PATHINFO_FILENAME);
+            foreach ($forbiddenFilenamePostfixes as $postfix) {
+                if (str_ends_with($basename, $postfix)) {
+                    echo 'Resource ' . $resourceId . ' has forbidden filename (' . $basename . ')' . PHP_EOL;
+                    continue 2;
                 }
             }
+
+            $field = $this->rsFields['inventorynumber'];
+            $value = $resource[$field] ?? '';
+            if (is_int($value)) {
+                $value = (string) $value;
+            }
+            if (!is_string($value) || strlen($value) >= 180 || array_key_exists('inventorynumber', $this->rsFullDataFields)) {
+                // A search result can end in the middle of a number that also exists in Qi.
+                $value = $this->resourceSpace->getFullFieldValue($resourceId, $field);
+                if ($value === null) {
+                    echo 'WARNING: Could not read the complete inventory numbers for resource ' . $resourceId . '.' . PHP_EOL;
+                    continue;
+                }
+            }
+            if ($this->debug) {
+                echo 'Resource ' . $resourceId . ' for inventory numbers ' . $value . PHP_EOL;
+            }
+            $numbers = $this->parseInventoryNumbers($value, $forbiddenInventoryNumberPrefixes, $resourceId);
+            if ($numbers === []) {
+                if (preg_match('/^[\s,]*$/u', $value)) {
+                    echo 'Resource ' . $resourceId . ' has no inventory number.' . PHP_EOL;
+                }
+                continue;
+            }
+            $resource[$field] = $value;
+            $this->resourcesByResourceId[$resourceId] = $resource;
+            $this->inventoryNumbersByResourceId[$resourceId] = $numbers;
+            // Keep the existing image order (_01, _01_det1, _02, ..., _M01) within each Qi object.
+            preg_match('/_(M?[0-9]+(?:_retouche[0-9]*|_[rd]et[0-9]*)?)$/', $basename, $match);
+            $ending = $match[1] ?? '9999999999999999999';
+            foreach ($numbers as $position => $number) {
+                $this->resourcesByFilename[strtolower($number)][$ending][$resourceId] = $position;
+            }
         }
-        foreach($tmpResourcesByFilename as $inventoryNumber => $resourcesByEnding) {
-            ksort($resourcesByEnding);
-            $this->resourcesByFilename[$inventoryNumber] = $resourcesByEnding;
+        foreach (array_keys($this->resourcesByFilename) as $key) {
+            ksort($this->resourcesByFilename[$key]);
         }
+    }
+
+    /** The original position is significant: only position zero can supply ResourceSpace metadata. */
+    private function parseInventoryNumbers(string $value, array $forbiddenPrefixes, int $resourceId): array
+    {
+        $numbers = [];
+        $seen = [];
+        foreach ($this->splitInventoryNumbers($value) as $position => $part) {
+            $number = preg_replace('/^\s+|\s+$/u', '', $part);
+            if ($number === null || $number === '') {
+                continue;
+            }
+            // Each registration can store up to 255 characters for its individual number.
+            if (preg_match('/^.{256}/us', $number)) {
+                echo 'WARNING: Skipping an inventory number longer than 255 characters for resource ' . $resourceId . '.' . PHP_EOL;
+                continue;
+            }
+            foreach ($forbiddenPrefixes as $prefix) {
+                if (str_starts_with($number, $prefix)) {
+                    echo 'Resource ' . $resourceId . ' has forbidden inventory number (' . $number . ')' . PHP_EOL;
+                    continue 2;
+                }
+            }
+            $key = strtolower($number);
+            if (!isset($seen[$key])) {
+                $numbers[$position] = $number;
+                $seen[$key] = true;
+            }
+        }
+        return $numbers;
+    }
+
+    private function splitInventoryNumbers(string $value): array
+    {
+        if (!str_contains($value, ',') || !str_contains($value, '(')) {
+            return explode(',', $value);
+        }
+
+        // Only a matched pair protects a comma. Nested parentheses belong to the same number.
+        $openings = [];
+        $closingByOpening = [];
+        $length = strlen($value);
+        for ($i = 0; $i < $length; $i++) {
+            if ($value[$i] === '(') {
+                $openings[] = $i;
+            } elseif ($value[$i] === ')' && $openings !== []) {
+                $closingByOpening[array_pop($openings)] = $i;
+            }
+        }
+
+        $parts = [];
+        $start = 0;
+        for ($i = 0; $i < $length; $i++) {
+            if (isset($closingByOpening[$i])) {
+                $i = $closingByOpening[$i];
+            } elseif ($value[$i] === ',') {
+                $parts[] = substr($value, $start, $i - $start);
+                $start = $i + 1;
+            }
+        }
+        $parts[] = substr($value, $start);
+        return $parts;
     }
 
     private function reportMissingLinks(): void
@@ -689,51 +843,103 @@ class ProcessCommand extends Command
     private function linkImportedResources(): void
     {
         $twoWeeksAgo = new DateTime('-2 weeks');
-        foreach($this->importedResources as $ir) {
-            if($ir->getLinked() === 0) {
-                $key = $this->resourceKey($ir->getResourceId(), $ir->getObjectId());
-                if(isset($this->previouslyLinkedResources[$key]) || $ir->getImportTimestamp() < $twoWeeksAgo) {
-                    echo 'WARNING: Pending import for resource ' . $ir->getResourceId() . ' on object ' . $ir->getObjectId()
-                        . ' requires manual review (successful link history or import older than two weeks).'
-                        . ' Registration retained; no automatic reimport or relinking.' . PHP_EOL;
-                    continue;
-                }
-                if(array_key_exists($ir->getResourceId(), $this->resourcesByResourceId) && array_key_exists($ir->getObjectId(), $this->objectsByObjectId)) {
-                    $resource = $this->resourcesByResourceId[$ir->getResourceId()];
-                    $object = $this->getObjectForNewLink($this->objectsByObjectId[$ir->getObjectId()],
-                        trim($resource[$this->rsFields['inventorynumber']]));
-                    if($object === null) {
-                        continue;
-                    }
-                    $images = $this->qiImages[$ir->getObjectId()];
-                    $qiImage = $this->findResourceLink($images, $ir->getResourceId());
-                    $addLinkDams = $qiImage === null;
-                    if($addLinkDams) {
-                        $qiImage = $this->qi->getMatchingImageToBeLinked($images, $ir->getOriginalFilename(), $ir->getWidth(), $ir->getHeight(), $ir->getFilesize(), $this->qiMediaFolderIds);
-                    }
-                    if ($qiImage !== null) {
-                        if($this->update) {
-                            $this->qi->updateMetadata($qiImage, $resource, $this->rsFields, $this->qiImportMapping, $this->qiLinkDamsPrefix, $addLinkDams, $this->qiReindexUrl . $ir->getObjectId());
-                            $ir->setLinked(1);
-                            $this->entityManager->persist($ir);
-                            $this->entityManager->flush();
-                            $this->previouslyLinkedResources[$key] = true;
-                        }
-                        $this->linkedResources[$key] = true;
-                    } else {
-                        echo 'ERROR: No matching image found for resource ' . $ir->getResourceId() . ' with object ' . $ir->getObjectId() . ' (inventory number ' . $ir->getInventoryNumber() . ')' . PHP_EOL;
-                    }
-                } else {
-                    echo 'ERROR: No match found for resource ' . $ir->getResourceId() . ' with object ' . $ir->getObjectId() . ' (inventory number ' . $ir->getInventoryNumber() . ')' . PHP_EOL;
+        $pendingByObject = [];
+        foreach ($this->importedResources as $key => $registration) {
+            if ($registration->getLinked() !== 0) {
+                continue;
+            }
+            if (isset($this->previouslyLinkedResources[$key]) || $registration->getImportTimestamp() < $twoWeeksAgo) {
+                echo 'WARNING: Pending import for resource ' . $registration->getResourceId() . ' on object ' . $registration->getObjectId()
+                    . ' requires manual review (successful link history or import older than two weeks).'
+                    . ' Registration retained; no automatic reimport or relinking.' . PHP_EOL;
+                continue;
+            }
+            if (!$this->isInventoryNumberStillListed($registration)) {
+                echo 'Skipping pending link for resource ' . $registration->getResourceId() . ': inventory number ' . $registration->getInventoryNumber() . ' is no longer listed for processing.' . PHP_EOL;
+                continue;
+            }
+            $pendingByObject[$registration->getObjectId()][$key] = $registration;
+        }
+
+        foreach ($pendingByObject as $objectId => $pending) {
+            foreach ($pending as $key => $registration) {
+                $object = $this->objectsByObjectId[$objectId] ?? null;
+                if ($object === null) {
+                    echo 'Skipping pending link for resource ' . $registration->getResourceId() . ': no active Qi object ' . $objectId . '.' . PHP_EOL;
+                    unset($pending[$key]);
+                } elseif ($this->getObjectForNewLink($object, $registration->getInventoryNumber()) === null) {
+                    unset($pending[$key]);
                 }
             }
+            if ($pending === []) {
+                continue;
+            }
+            $matches = $this->matchPendingImages($pending, $this->qiImages[$objectId]);
+            $reindexUrl = $this->qiReindexUrl . $objectId;
+            if ($this->update && $this->httpUtil->get($reindexUrl) !== false && count($matches) < count($pending)) {
+                // Newly imported media can become visible only after Qi reindexes the active object.
+                $number = reset($pending)->getInventoryNumber();
+                if ($this->getObjectForNewLink($this->objectsByObjectId[$objectId], $number, afterReindex: true) === null) {
+                    continue;
+                }
+                $matches = $this->matchPendingImages($pending, $this->qiImages[$objectId]);
+            }
+            foreach ($pending as $key => $registration) {
+                $resourceId = $registration->getResourceId();
+                $image = $matches[$key] ?? null;
+                if ($image === null) {
+                    echo 'ERROR: No matching image found for resource ' . $resourceId . ' with object ' . $objectId . ' (inventory number ' . $registration->getInventoryNumber() . ')' . PHP_EOL;
+                    continue;
+                }
+                if ($this->update) {
+                    $addLink = !$this->qi->hasLinkDams($image);
+                    $updated = $this->qi->updateMetadata($image, $this->resourcesByResourceId[$resourceId], $this->rsFields,
+                        $this->qiImportMapping, $this->qiLinkDamsPrefix, $addLink, $reindexUrl);
+                    if ($addLink && !$updated) {
+                        continue;
+                    }
+                    $this->qiImages[$objectId][$image['id']]['link_dams'] = $this->qiLinkDamsPrefix . $resourceId;
+                    $registration->setLinked(1);
+                    $this->entityManager->persist($registration);
+                    $this->entityManager->flush();
+                    $this->previouslyLinkedResources[$key] = true;
+                }
+                $this->linkedResources[$key] = true;
+            }
         }
+    }
+
+    private function matchPendingImages(array $pending, array $images): array
+    {
+        $matches = [];
+        foreach ($pending as $key => $registration) {
+            $resourceId = $registration->getResourceId();
+            $image = $this->findResourceLink($images, $resourceId)
+                ?? $this->qi->getMatchingImageToBeLinked($images, $registration->getOriginalFilename(),
+                    $registration->getWidth(), $registration->getHeight(), $registration->getFilesize(), $this->qiMediaFolderIds);
+            if ($image !== null) {
+                $matches[$key] = $image;
+                // Reserve the image in this snapshot so two pending photos cannot claim it.
+                $images[$image['id']]['link_dams'] = $this->qiLinkDamsPrefix . $resourceId;
+            }
+        }
+        return $matches;
+    }
+
+    private function isInventoryNumberStillListed(Resource $registration): bool
+    {
+        foreach ($this->inventoryNumbersByResourceId[$registration->getResourceId()] ?? [] as $number) {
+            if (strcasecmp($number, $registration->getInventoryNumber()) === 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private function updateQiSelfMetadata(): void
     {
         foreach($this->objectsByObjectId as $objectId => $object) {
-            if(!empty($this->qiImages[$objectId])) {
+            if(!$this->qi->objectRetrievalFailed($objectId) && !empty($this->qiImages[$objectId])) {
                 $hasLinkDams = false;
                 foreach ($this->qiImages[$objectId] as $id => $image) {
                     if($this->qi->hasLinkDams($image)) {

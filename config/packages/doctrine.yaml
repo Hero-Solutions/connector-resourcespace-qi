@@ -6,6 +6,12 @@ doctrine:
         # either here or in the DATABASE_URL env var (see .env file)
         #server_version: '16'
 
+        options:
+            # PDO::MYSQL_ATTR_INIT_COMMAND, applied on every connect and reconnect.
+            # A full processing run can leave the connection idle for hours while it only
+            # talks HTTP, which would exceed the eight hour server default of wait_timeout.
+            1002: 'SET SESSION wait_timeout = 86400'
+
         profiling_collect_backtrace: '%kernel.debug%'
         use_savepoints: true
     orm:

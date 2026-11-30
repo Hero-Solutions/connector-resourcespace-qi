@@ -48,6 +48,25 @@ class ResourceSpace
         return $result;
     }
 
+    public function getFullFieldValue(int $resourceId, string $searchField): ?string
+    {
+        $fields = $this->getRawResourceFieldData($resourceId);
+        if (!is_array($fields)) {
+            return null;
+        }
+        // Search results identify joined fields as field105; full metadata identifies them by ref.
+        $byRef = preg_match('/^field([0-9]+)$/D', $searchField, $match);
+        $key = $byRef ? 'ref' : 'name';
+        $expected = $byRef ? $match[1] : $searchField;
+        foreach ($fields as $field) {
+            if ((string) ($field[$key] ?? '') === $expected) {
+                $value = $field['value'] ?? null;
+                return is_string($value) || is_int($value) ? (string) $value : null;
+            }
+        }
+        return null;
+    }
+
     public function getRawResourceFieldData($id): mixed
     {
         $data = $this->doApiCall('get_resource_field_data&param1=' . $id);
